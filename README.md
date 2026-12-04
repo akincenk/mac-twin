@@ -53,6 +53,16 @@ mac-twin apply ~/my-mac --upgrade # also upgrade outdated brew packages
 
 `apply` lists only real changes: settings domains and dotfiles that already match are left alone. For Homebrew it installs only what is missing; packages that are installed but outdated stay as they are unless you pass `--upgrade`. Without a terminal (cron, CI, a pipe) it refuses to run unless you pass `--yes`. Answering anything but `y` changes nothing and exits 1.
 
+To undo the dotfile part of an `apply`:
+
+```sh
+mac-twin restore                            # list backups, oldest first
+mac-twin restore 20261204-140044 --dry-run  # what would be put back
+mac-twin restore 20261204-140044            # ask once, then put the files back
+```
+
+`restore` backs up the files it overwrites too, so it can be undone the same way. It only puts back files that `apply` overwrote: dotfiles that `apply` created new stay, and `defaults` imports are not backed up yet.
+
 `mac-twin.toml`:
 
 ```toml

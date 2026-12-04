@@ -277,3 +277,79 @@ def test_parse_mas_list_ignores_noise():
         "497799835": "Xcode",
         "409183694": "Keynote",
     }
+
+
+def make_backup(home, name, files):
+    for rel, text in files.items():
+        path = home / ".mac-twin-backup" / name / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def test_restore_lists_backups(mac, capsys):
+    assert cli.main(["restore"]) == 0
+    assert "no backups" in capsys.readouterr().out
+
+    make_backup(mac.home, "20261201-090000", {".zshrc": "a\n"})
+    make_backup(mac.home, "20261204-140044", {".zshrc": "b\n", ".config/git/ignore": "c\n"})
+    (mac.home / ".mac-twin-backup/notes").mkdir()  # not a backup name, not listed
+
+    assert cli.main(["restore"]) == 0
+    out = capsys.readouterr().out
+    assert "20261201-090000  1 file(s)\n20261204-140044  2 file(s)\n" in out
+    assert "mac-twin restore 20261204-140044" in out
+    assert "notes" not in out
+
+
+def test_restore_puts_files_back_and_backs_up_current(mac, capsys):
+    make_backup(mac.home, "20261204-140044", {".zshrc": "old\n", ".config/git/ignore": "same\n"})
+    (mac.home / ".zshrc").write_text("new\n")
+    (mac.home / ".config/git").mkdir(parents=True)
+    (mac.home / ".config/git/ignore").write_text("same\n")
+
+    assert cli.main(["restore", "20261204-140044", "--dry-run"]) == 0
+    assert capsys.readouterr().out == "would restore ~/.zshrc\n"
+    assert (mac.home / ".zshrc").read_text() == "new\n"
+
+    assert cli.main(["restore", "20261204-140044", "--yes"]) == 0
+    assert (mac.home / ".zshrc").read_text() == "old\n"
+    saved = [p for p in (mac.home / ".mac-twin-backup").glob("*/.zshrc") if p.read_text() == "new\n"]
+    assert len(saved) == 1 and saved[0].parent.name != "20261204-140044"
+
+    assert cli.main(["restore", "20261204-140044"]) == 0
+    assert "already matches" in capsys.readouterr().out
+
+
+def test_restore_asks_without_yes(mac, monkeypatch, capsys):
+    make_backup(mac.home, "20261204-140044", {".zshrc": "old\n"})
+    (mac.home / ".zshrc").write_text("new\n")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False, raising=False)
+    assert cli.main(["restore", "20261204-140044"]) == 2
+    assert "pass --yes to restore" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda msg: "n")
+    assert cli.main(["restore", "20261204-140044"]) == 1
+    assert (mac.home / ".zshrc").read_text() == "new\n"
+
+
+@pytest.mark.parametrize("name", ["20990101-000000", "../setup", "notes"])
+def test_restore_unknown_backup(mac, name, capsys):
+    (mac.home / ".mac-twin-backup/notes").mkdir(parents=True)
+    assert cli.main(["restore", name]) == 2
+    assert "no backup named" in capsys.readouterr().err
+
+
+def test_restore_refuses_secret_paths(mac, capsys):
+    make_backup(mac.home, "20261204-140044", {".ssh/config": "Host *\n"})
+    assert cli.main(["restore", "20261204-140044", "--yes"]) == 2
+    assert "secrets" in capsys.readouterr().err
+    assert not (mac.home / ".ssh").exists()
+
+
+def test_backup_folder_never_reused(mac, monkeypatch):
+    monkeypatch.setattr(cli.time, "time", lambda: 1_800_000_000.0)
+    first = cli.new_backup_root()
+    first.mkdir(parents=True)
+    second = cli.new_backup_root()
+    assert second != first and cli.BACKUP_NAME_RE.match(second.name)

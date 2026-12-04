@@ -28,6 +28,8 @@ SECRET_PATHS = (
     ".docker/config.json", ".config/gh/hosts.yml",
 )
 SECTIONS = ("brew", "defaults", "dotfiles", "mas")
+BACKUP_DIR = ".mac-twin-backup"
+BACKUP_NAME_RE = re.compile(r"^\d{8}-\d{6}$")
 
 
 class ConfigError(Exception):
@@ -180,7 +182,7 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
                 continue
             steps.append((f"import defaults {d}", lambda d=d, plist=plist: run(["defaults", "import", d, str(plist)])))
     if "dotfiles" in only:
-        backup_root = home / ".mac-twin-backup" / time.strftime("%Y%m%d-%H%M%S")
+        backup_root = new_backup_root()
         for rel in dotfiles:
             src = folder / "dotfiles" / rel
             dest = home / rel
@@ -198,6 +200,14 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
     return steps
 
 
+def new_backup_root() -> Path:
+    """A backup folder name not used yet, so a second run in the same second never overwrites a backup."""
+    root, t = Path.home() / BACKUP_DIR, time.time()
+    while (path := root / time.strftime("%Y%m%d-%H%M%S", time.localtime(t))).exists():
+        t += 1
+    return path
+
+
 def write_dotfile(src: Path, dest: Path, backup: Path) -> None:
     if dest.exists():
         backup.parent.mkdir(parents=True, exist_ok=True)
@@ -206,21 +216,21 @@ def write_dotfile(src: Path, dest: Path, backup: Path) -> None:
     shutil.copyfile(src, dest)
 
 
-def cmd_apply(folder: Path, only: set[str], dry_run: bool, yes: bool, upgrade: bool = False) -> int:
-    steps = plan_apply(folder, only, upgrade)
+def run_steps(steps: list[tuple[str, Callable[[], object]]], dry_run: bool, yes: bool, verb: str) -> int:
+    """Print the plan, ask once (unless --yes), then run every step."""
     for text, _ in steps:
         print(f"would {text}")
     if dry_run:
         return 0
     if not steps:
-        print("nothing to apply")
+        print(f"nothing to {verb}")
         return 0
     if not yes:
         if not sys.stdin.isatty():
             sys.stdout.flush()  # keep the summary above the error when output is piped
-            raise ConfigError("not asking for confirmation without a terminal; pass --yes to apply")
+            raise ConfigError(f"not asking for confirmation without a terminal; pass --yes to {verb}")
         try:
-            answer = input(f"apply {len(steps)} change(s)? [y/N] ")
+            answer = input(f"{verb} {len(steps)} change(s)? [y/N] ")
         except EOFError:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
@@ -229,9 +239,49 @@ def cmd_apply(folder: Path, only: set[str], dry_run: bool, yes: bool, upgrade: b
     for text, action in steps:
         action()
         print(text)
-    if any(text.startswith("import defaults ") for text, _ in steps):
-        print("some defaults only take effect after logging out or restarting the app (e.g. killall Dock)")
     return 0
+
+
+def cmd_apply(folder: Path, only: set[str], dry_run: bool, yes: bool, upgrade: bool = False) -> int:
+    steps = plan_apply(folder, only, upgrade)
+    code = run_steps(steps, dry_run, yes, "apply")
+    if code == 0 and not dry_run and any(text.startswith("import defaults ") for text, _ in steps):
+        print("some defaults only take effect after logging out or restarting the app (e.g. killall Dock)")
+    return code
+
+
+def backup_files(folder: Path) -> list[str]:
+    """Dotfile paths (relative to ~) inside one backup folder; symlinks are ignored."""
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def cmd_restore(name: str | None, dry_run: bool, yes: bool) -> int:
+    root = Path.home() / BACKUP_DIR
+    backups = sorted(d.name for d in root.iterdir() if d.is_dir() and BACKUP_NAME_RE.match(d.name)) if root.is_dir() else []
+    if name is None:
+        if not backups:
+            print(f"no backups in ~/{BACKUP_DIR}")
+            return 0
+        for b in backups:
+            print(f"{b}  {len(backup_files(root / b))} file(s)")
+        print(f"restore one with: mac-twin restore {backups[-1]}")
+        return 0
+    if name not in backups:
+        raise ConfigError(f"no backup named {name!r} in ~/{BACKUP_DIR}; run 'mac-twin restore' to list them")
+    src_root = root / name
+    # Restoring overwrites files too, so the current versions get a backup of their own.
+    backup_root = new_backup_root()
+    steps: list[tuple[str, Callable[[], object]]] = []
+    for rel in backup_files(src_root):
+        check_dotfile(rel)  # a backup folder edited by hand must not write outside ~ or over credentials
+        src, dest = src_root / rel, Path.home() / rel
+        if dest.is_file() and dest.read_bytes() == src.read_bytes():
+            continue
+        steps.append((f"restore ~/{rel}", lambda rel=rel, src=src, dest=dest: write_dotfile(src, dest, backup_root / rel)))
+    if not steps:
+        print(f"every file in {name} already matches")
+        return 0
+    return run_steps(steps, dry_run, yes, "restore")
 
 
 def diff_dicts(a: dict, b: dict) -> list[str]:
@@ -311,9 +361,19 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("-y", "--yes", action="store_true", help="apply without asking for confirmation")
             p.add_argument("--upgrade", action="store_true",
                            help="also upgrade outdated brew packages (default: install missing ones only)")
+    p = sub.add_parser("restore", help=f"put dotfiles back from ~/{BACKUP_DIR}; lists backups without a name")
+    p.add_argument("backup", nargs="?", help="backup folder name, e.g. 20261204-140044")
+    p.add_argument("--dry-run", action="store_true", help="print what would change, change nothing")
+    p.add_argument("-y", "--yes", action="store_true", help="restore without asking for confirmation")
     args = parser.parse_args(argv)
     if args.command == "init":
         return cmd_init(args.folder)
+    if args.command == "restore":
+        try:
+            return cmd_restore(args.backup, args.dry_run, args.yes)
+        except ConfigError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     if unknown := only - set(SECTIONS):
         parser.error(f"unknown section(s): {', '.join(sorted(unknown))}")
