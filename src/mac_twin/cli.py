@@ -180,7 +180,8 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
         if res.returncode == 0:
             print("brew: nothing to install or upgrade" if upgrade else "brew: nothing to install")
         else:
-            print("\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s))
+            # brew ends with a hint to run plain `brew bundle install`, which would upgrade outdated packages too.
+            print("\n".join(ln for ln in (res.stdout + res.stderr).splitlines() if ln and "brew bundle install" not in ln))
             install = ["brew", "bundle", "install", "--file", str(brewfile), mode]
             steps.append((f"run brew bundle install {mode}", lambda: run(install)))
     if "defaults" in only:
@@ -189,7 +190,8 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
             if not plist.is_file():
                 print(f"skip: {plist} missing")
                 continue
-            if plistlib.loads(plist.read_bytes()) == export_defaults(d):
+            current = export_defaults(d)
+            if current | plistlib.loads(plist.read_bytes()) == current:  # import merges, so extra keys here stay
                 continue
             steps.append((f"import defaults {d}", lambda d=d, plist=plist: import_defaults(d, plist, [], backup_root)))
     if "dotfiles" in only:
