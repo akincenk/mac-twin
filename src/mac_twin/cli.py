@@ -29,6 +29,11 @@ SECRET_PATHS = (
 )
 SECTIONS = ("brew", "defaults", "dotfiles", "mas")
 BACKUP_DIR = ".mac-twin-backup"
+# Inside a backup folder: what restore needs besides the overwritten dotfiles.
+#   created/<path>                    a dotfile that did not exist before, as mac-twin wrote it
+#   defaults/<domain>.before.plist    the settings domain before the change
+#   defaults/<domain>.after.plist     the same domain with the change
+RECORDS = ".mac-twin"
 BACKUP_NAME_RE = re.compile(r"^\d{8}-\d{6}$")
 
 
@@ -55,6 +60,8 @@ def check_dotfile(rel: object) -> str:
     norm = p.as_posix()
     if any(norm == s or norm.startswith(s + "/") for s in SECRET_PATHS):
         raise ConfigError(f"refusing {rel}: it usually contains secrets")
+    if p.parts[0] == RECORDS:
+        raise ConfigError(f"refusing {rel}: mac-twin uses that name inside its backups")
     return norm
 
 
@@ -102,6 +109,10 @@ def brewfile_lines(text: str) -> set[str]:
 
 def dump_brewfile(dest: Path) -> None:
     run(["brew", "bundle", "dump", "--file", str(dest), "--force", "--no-mas"])
+
+
+def export_defaults(domain: str) -> dict:
+    return plistlib.loads(run(["defaults", "export", domain, "-"], text=False).stdout)
 
 
 def available(tool: str) -> bool:
@@ -158,6 +169,7 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
     domains, dotfiles = load_config(folder)
     home = Path.home()
     steps: list[tuple[str, Callable[[], object]]] = []
+    backup_root = new_backup_root()
     brewfile = folder / "Brewfile"
     if "brew" in only and brewfile.is_file() and available("brew"):
         # Without --no-upgrade, brew bundle counts outdated packages as missing and install upgrades them all.
@@ -177,12 +189,10 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
             if not plist.is_file():
                 print(f"skip: {plist} missing")
                 continue
-            current = plistlib.loads(run(["defaults", "export", d, "-"], text=False).stdout)
-            if plistlib.loads(plist.read_bytes()) == current:
+            if plistlib.loads(plist.read_bytes()) == export_defaults(d):
                 continue
-            steps.append((f"import defaults {d}", lambda d=d, plist=plist: run(["defaults", "import", d, str(plist)])))
+            steps.append((f"import defaults {d}", lambda d=d, plist=plist: import_defaults(d, plist, [], backup_root)))
     if "dotfiles" in only:
-        backup_root = new_backup_root()
         for rel in dotfiles:
             src = folder / "dotfiles" / rel
             dest = home / rel
@@ -191,7 +201,7 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
                 continue
             if dest.is_file() and dest.read_bytes() == src.read_bytes():
                 continue
-            steps.append((f"write ~/{rel}", lambda rel=rel, src=src, dest=dest: write_dotfile(src, dest, backup_root / rel)))
+            steps.append((f"write ~/{rel}", lambda rel=rel, src=src: write_dotfile(src, rel, backup_root)))
     if "mas" in only and (folder / "mas.txt").is_file() and available("mas"):
         installed = parse_mas_list(run(["mas", "list"]).stdout)
         for app_id, name in read_mas_file(folder / "mas.txt").items():
@@ -208,12 +218,46 @@ def new_backup_root() -> Path:
     return path
 
 
-def write_dotfile(src: Path, dest: Path, backup: Path) -> None:
+def write_dotfile(src: Path, rel: str, backup_root: Path) -> None:
+    dest = Path.home() / rel
     if dest.exists():
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(dest, backup)
+        copy_file(dest, backup_root / rel)
+    elif not dest.is_symlink():  # writing through a dangling link creates its target, not ~/rel
+        copy_file(src, backup_root / RECORDS / "created" / rel)
+    copy_file(src, dest)
+
+
+def remove_dotfile(rel: str, backup_root: Path) -> None:
+    copy_file(Path.home() / rel, backup_root / rel)
+    (Path.home() / rel).unlink()
+
+
+def copy_file(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dest)
+
+
+def import_defaults(domain: str, plist: Path, remove: list[str], backup_root: Path) -> None:
+    """Import plist into domain and delete the keys in `remove`, after recording how to undo both."""
+    before = export_defaults(domain)
+    values = plistlib.loads(plist.read_bytes())
+    # `defaults import` merges: keys that are not in the plist stay as they are.
+    after = {k: v for k, v in (before | values).items() if k not in remove}
+    records = backup_root / RECORDS / "defaults"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / f"{domain}.before.plist").write_bytes(plistlib.dumps(before))
+    (records / f"{domain}.after.plist").write_bytes(plistlib.dumps(after))
+    if values:
+        run(["defaults", "import", domain, str(plist)])
+    for key in remove:
+        run(["defaults", "delete", domain, key])
+
+
+def undo_defaults(domain: str, put_back: dict, remove: list[str], backup_root: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        plist = Path(tmp) / "put-back.plist"
+        plist.write_bytes(plistlib.dumps(put_back))
+        import_defaults(domain, plist, remove, backup_root)
 
 
 def run_steps(steps: list[tuple[str, Callable[[], object]]], dry_run: bool, yes: bool, verb: str) -> int:
@@ -239,20 +283,49 @@ def run_steps(steps: list[tuple[str, Callable[[], object]]], dry_run: bool, yes:
     for text, action in steps:
         action()
         print(text)
+    if any(text.split()[1] == "defaults" for text, _ in steps):
+        print("some defaults only take effect after logging out or restarting the app (e.g. killall Dock)")
     return 0
 
 
 def cmd_apply(folder: Path, only: set[str], dry_run: bool, yes: bool, upgrade: bool = False) -> int:
-    steps = plan_apply(folder, only, upgrade)
-    code = run_steps(steps, dry_run, yes, "apply")
-    if code == 0 and not dry_run and any(text.startswith("import defaults ") for text, _ in steps):
-        print("some defaults only take effect after logging out or restarting the app (e.g. killall Dock)")
-    return code
+    return run_steps(plan_apply(folder, only, upgrade), dry_run, yes, "apply")
 
 
 def backup_files(folder: Path) -> list[str]:
-    """Dotfile paths (relative to ~) inside one backup folder; symlinks are ignored."""
-    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+    """Dotfile paths (relative to ~) inside one backup folder; symlinks and mac-twin's records are ignored."""
+    paths = (p.relative_to(folder) for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+    return sorted(p.as_posix() for p in paths if p.parts[0] != RECORDS)
+
+
+def created_files(backup: Path) -> list[str]:
+    return backup_files(backup / RECORDS / "created")
+
+
+def backup_domains(backup: Path) -> list[str]:
+    """Settings domains with a complete record in one backup folder."""
+    records = backup / RECORDS / "defaults"
+    names = sorted(p.name.removesuffix(".after.plist") for p in records.glob("*.after.plist"))
+    return [n for n in names if DOMAIN_RE.match(n) and (records / f"{n}.before.plist").is_file()]
+
+
+def describe_backup(backup: Path) -> str:
+    parts = [f"{len(backup_files(backup))} file(s)"]
+    if created := created_files(backup):
+        parts.append(f"{len(created)} new file(s)")
+    if domains := backup_domains(backup):
+        parts.append(f"{len(domains)} settings domain(s)")
+    return ", ".join(parts)
+
+
+def plan_undo_defaults(backup: Path, domain: str) -> tuple[dict, list[str]]:
+    """(values to put back, keys to delete) for the keys the backed up change touched; other keys are left alone."""
+    records = backup / RECORDS / "defaults"
+    before = plistlib.loads((records / f"{domain}.before.plist").read_bytes())
+    after = plistlib.loads((records / f"{domain}.after.plist").read_bytes())
+    current = export_defaults(domain)
+    put_back = {k: v for k, v in before.items() if after.get(k) != v and current.get(k) != v}
+    return put_back, sorted(k for k in after if k not in before and k in current)
 
 
 def cmd_restore(name: str | None, dry_run: bool, yes: bool) -> int:
@@ -263,7 +336,7 @@ def cmd_restore(name: str | None, dry_run: bool, yes: bool) -> int:
             print(f"no backups in ~/{BACKUP_DIR}")
             return 0
         for b in backups:
-            print(f"{b}  {len(backup_files(root / b))} file(s)")
+            print(f"{b}  {describe_backup(root / b)}")
         print(f"restore one with: mac-twin restore {backups[-1]}")
         return 0
     if name not in backups:
@@ -277,9 +350,23 @@ def cmd_restore(name: str | None, dry_run: bool, yes: bool) -> int:
         src, dest = src_root / rel, Path.home() / rel
         if dest.is_file() and dest.read_bytes() == src.read_bytes():
             continue
-        steps.append((f"restore ~/{rel}", lambda rel=rel, src=src, dest=dest: write_dotfile(src, dest, backup_root / rel)))
+        steps.append((f"restore ~/{rel}", lambda rel=rel, src=src: write_dotfile(src, rel, backup_root)))
+    for rel in created_files(src_root):
+        check_dotfile(rel)
+        written, dest = src_root / RECORDS / "created" / rel, Path.home() / rel
+        if not dest.is_file():
+            continue
+        if dest.is_symlink() or dest.read_bytes() != written.read_bytes():
+            print(f"keep ~/{rel}: it changed after mac-twin created it")
+            continue
+        steps.append((f"remove ~/{rel}", lambda rel=rel: remove_dotfile(rel, backup_root)))
+    for d in backup_domains(src_root):
+        put_back, remove = plan_undo_defaults(src_root, d)
+        if put_back or remove:
+            steps.append((f"restore defaults {d} ({len(put_back) + len(remove)} setting(s))",
+                          lambda d=d, put_back=put_back, remove=remove: undo_defaults(d, put_back, remove, backup_root)))
     if not steps:
-        print(f"every file in {name} already matches")
+        print(f"nothing left to restore from {name}")
         return 0
     return run_steps(steps, dry_run, yes, "restore")
 
@@ -319,7 +406,7 @@ def cmd_diff(folder: Path, only: set[str]) -> int:
             if not plist.is_file():
                 continue
             saved = plistlib.loads(plist.read_bytes())
-            current = plistlib.loads(run(["defaults", "export", d, "-"], text=False).stdout)
+            current = export_defaults(d)
             lines = diff_dicts(saved, current)
             if lines:
                 print(f"defaults {d}:")
@@ -361,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("-y", "--yes", action="store_true", help="apply without asking for confirmation")
             p.add_argument("--upgrade", action="store_true",
                            help="also upgrade outdated brew packages (default: install missing ones only)")
-    p = sub.add_parser("restore", help=f"put dotfiles back from ~/{BACKUP_DIR}; lists backups without a name")
+    p = sub.add_parser("restore", help=f"undo an apply from ~/{BACKUP_DIR}; lists backups without a name")
     p.add_argument("backup", nargs="?", help="backup folder name, e.g. 20261204-140044")
     p.add_argument("--dry-run", action="store_true", help="print what would change, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="restore without asking for confirmation")
