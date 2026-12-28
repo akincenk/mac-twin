@@ -25,3 +25,5 @@ Total: about 28.5 hours.
 - #2 `restore` command for dotfile backups
 - #3 `brew bundle check` through the shared `run` helper (PR #21)
 - #24 `apply` installs missing brew packages only, `--upgrade` for the old behaviour
+- #34 `apply` backs up settings, `restore` puts them back
+- #35 `restore` removes dotfiles that `apply` created

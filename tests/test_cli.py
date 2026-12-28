@@ -32,6 +32,10 @@ class FakeMac:
             Path(cmd[cmd.index("--file") + 1]).write_text(self.brewfile)
         elif cmd[:2] == ["defaults", "export"]:
             out = plistlib.dumps(self.defaults.get(cmd[2], {}))
+        elif cmd[:2] == ["defaults", "import"]:  # the real one merges, it does not replace the domain
+            self.defaults.setdefault(cmd[2], {}).update(plistlib.loads(Path(cmd[3]).read_bytes()))
+        elif cmd[:2] == ["defaults", "delete"]:
+            del self.defaults[cmd[2]][cmd[3]]
         elif cmd == ["mas", "list"]:
             out = self.mas
         return subprocess.CompletedProcess(cmd, 0, out, "")
@@ -249,7 +253,7 @@ def test_dotfile_with_home_prefix(mac):
 
 @pytest.mark.parametrize("entry", [
     "/etc/hosts", "../outside", ".ssh/id_ed25519", "~/.ssh/config", ".aws", ".netrc", "",
-    "~", "~/", "~other/.zshrc", "~/~/.vimrc",
+    ".mac-twin/created/x", "~", "~/", "~other/.zshrc", "~/~/.vimrc",
 ])
 def test_rejects_unsafe_dotfiles(mac, entry, capsys):
     (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
@@ -317,7 +321,7 @@ def test_restore_puts_files_back_and_backs_up_current(mac, capsys):
     assert len(saved) == 1 and saved[0].parent.name != "20261204-140044"
 
     assert cli.main(["restore", "20261204-140044"]) == 0
-    assert "already matches" in capsys.readouterr().out
+    assert "nothing left to restore from 20261204-140044" in capsys.readouterr().out
 
 
 def test_restore_asks_without_yes(mac, monkeypatch, capsys):
@@ -353,3 +357,98 @@ def test_backup_folder_never_reused(mac, monkeypatch):
     first.mkdir(parents=True)
     second = cli.new_backup_root()
     assert second != first and cli.BACKUP_NAME_RE.match(second.name)
+
+
+def backup_names(mac):
+    return sorted(d.name for d in (mac.home / ".mac-twin-backup").iterdir())
+
+
+def test_restore_undoes_defaults_import(mac, capsys):
+    save_dock(mac, {"tilesize": 64, "orientation": "left"})
+    assert cli.main(["apply", str(mac.folder), "--only", "defaults", "--yes"]) == 0
+    dock = mac.defaults["com.apple.dock"]
+    assert dock == {"autohide": True, "tilesize": 64, "orientation": "left"}
+    dock["magnification"] = True  # set by the user after apply, so restore must leave it alone
+    [backup] = backup_names(mac)
+
+    capsys.readouterr()
+    assert cli.main(["restore"]) == 0
+    assert f"{backup}  0 file(s), 1 settings domain(s)" in capsys.readouterr().out
+    assert cli.main(["restore", backup, "--dry-run"]) == 0
+    assert capsys.readouterr().out == "would restore defaults com.apple.dock (2 setting(s))\n"
+    assert dock["tilesize"] == 64
+
+    assert cli.main(["restore", backup, "--yes"]) == 0
+    assert dock == {"autohide": True, "tilesize": 48, "magnification": True}
+    assert "logging out" in capsys.readouterr().out
+
+    # restore can be undone too, including the key it deleted
+    assert cli.main(["restore", backup_names(mac)[-1], "--yes"]) == 0
+    assert dock == {"autohide": True, "tilesize": 64, "orientation": "left", "magnification": True}
+
+
+def test_failed_import_leaves_a_backup(mac, monkeypatch):
+    save_dock(mac, {"tilesize": 64})
+    real = mac.run
+
+    def fail_import(cmd, **kw):
+        if cmd[:2] == ["defaults", "import"]:
+            raise subprocess.CalledProcessError(1, cmd, "", "no")
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(cli, "run", fail_import)
+    assert cli.main(["apply", str(mac.folder), "--only", "defaults", "--yes"]) == 2
+    [backup] = backup_names(mac)
+    before = mac.home / ".mac-twin-backup" / backup / ".mac-twin/defaults/com.apple.dock.before.plist"
+    assert plistlib.loads(before.read_bytes()) == {"autohide": True, "tilesize": 48}
+
+
+def apply_new_ignore(mac):
+    src = mac.folder / "dotfiles/.config/git/ignore"
+    src.parent.mkdir(parents=True)
+    src.write_text(".DS_Store\n")
+    assert cli.main(["apply", str(mac.folder), "--only", "dotfiles", "--yes"]) == 0
+    [backup] = backup_names(mac)
+    return mac.home / ".config/git/ignore", backup
+
+
+def test_restore_removes_files_apply_created(mac, capsys):
+    ignore, backup = apply_new_ignore(mac)
+    assert ignore.read_text() == ".DS_Store\n"
+
+    capsys.readouterr()
+    assert cli.main(["restore", backup, "--dry-run"]) == 0
+    assert capsys.readouterr().out == "would remove ~/.config/git/ignore\n"
+    assert ignore.exists()
+
+    assert cli.main(["restore", backup, "--yes"]) == 0
+    assert not ignore.exists()
+    assert cli.main(["restore", backup_names(mac)[-1], "--yes"]) == 0
+    assert ignore.read_text() == ".DS_Store\n"
+
+
+def test_restore_keeps_created_file_edited_since(mac, capsys):
+    ignore, backup = apply_new_ignore(mac)
+    ignore.write_text(".DS_Store\n*.log\n")
+
+    assert cli.main(["restore", backup, "--yes"]) == 0
+    assert "keep ~/.config/git/ignore" in capsys.readouterr().out
+    assert ignore.read_text() == ".DS_Store\n*.log\n"
+
+
+def test_restore_never_removes_a_symlink(mac):
+    ignore, backup = apply_new_ignore(mac)
+    target = mac.home / "real-ignore"
+    ignore.rename(target)
+    ignore.symlink_to(target)
+
+    assert cli.main(["restore", backup, "--yes"]) == 0
+    assert ignore.is_symlink() and target.exists()
+
+
+def test_restore_refuses_secret_path_in_created_record(mac):
+    make_backup(mac.home, "20261204-140044", {".mac-twin/created/.ssh/config": "Host *\n"})
+    (mac.home / ".ssh").mkdir()
+    (mac.home / ".ssh/config").write_text("Host *\n")
+    assert cli.main(["restore", "20261204-140044", "--yes"]) == 2
+    assert (mac.home / ".ssh/config").exists()

@@ -53,15 +53,15 @@ mac-twin apply ~/my-mac --upgrade # also upgrade outdated brew packages
 
 `apply` lists only real changes: settings domains and dotfiles that already match are left alone. For Homebrew it installs only what is missing; packages that are installed but outdated stay as they are unless you pass `--upgrade`. Without a terminal (cron, CI, a pipe) it refuses to run unless you pass `--yes`. Answering anything but `y` changes nothing and exits 1.
 
-To undo the dotfile part of an `apply`:
+To undo the settings and dotfiles of an `apply`:
 
 ```sh
 mac-twin restore                            # list backups, oldest first
 mac-twin restore 20261204-140044 --dry-run  # what would be put back
-mac-twin restore 20261204-140044            # ask once, then put the files back
+mac-twin restore 20261204-140044            # ask once, then undo it
 ```
 
-`restore` backs up the files it overwrites too, so it can be undone the same way. It only puts back files that `apply` overwrote: dotfiles that `apply` created new stay, and `defaults` imports are not backed up yet.
+`restore` puts back the dotfiles that `apply` overwrote, removes the ones it created (a file you edited since then is kept), and resets only the settings that `apply` changed. Homebrew packages and App Store apps stay installed. `restore` makes a backup of its own first, so it can be undone the same way.
 
 `mac-twin.toml`:
 
@@ -76,7 +76,7 @@ Dotfile paths are relative to your home folder; a leading `~/` is fine (`~/.vimr
 
 - Dotfile paths must stay inside your home folder. Absolute paths and `..` are rejected.
 - Paths that usually hold credentials (`.ssh`, `.gnupg`, `.aws`, `.netrc`, `.npmrc`, `.pypirc`, `.kube`, Docker and GitHub CLI auth files) are refused.
-- Before `apply` overwrites a dotfile it copies the old one to `~/.mac-twin-backup/<timestamp>/`.
+- Before `apply` overwrites a dotfile or imports a settings domain it saves the old one in `~/.mac-twin-backup/<timestamp>/`.
 - Commands are run without a shell, and defaults domain names are checked against a strict pattern.
 - Settings exports and dotfiles can still contain personal data (paths with your user name, tokens in a `.zshrc`). Read the folder, or run a scanner such as `gitleaks dir ~/my-mac`, before you push it anywhere public.
 
