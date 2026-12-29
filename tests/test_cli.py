@@ -242,6 +242,17 @@ def test_diff_reports_changes(mac, capsys):
     assert "autohide" not in out
 
 
+def test_diff_covers_the_other_entries_homebrew_writes(mac, capsys):
+    (mac.folder / "Brewfile").write_text(mac.brewfile + 'vscode "example.theme"\nnpm "example-cli"\n')
+    mac.brewfile += 'uv "example-tool"\n'
+
+    assert cli.main(["diff", str(mac.folder), "--only", "brew"]) == 1
+
+    out = capsys.readouterr().out
+    assert 'brew + npm "example-cli"\nbrew + vscode "example.theme"\nbrew - uv "example-tool"\n' in out
+    assert "3 difference(s)" in out
+
+
 def test_diff_clean_returns_zero(mac):
     (mac.folder / "Brewfile").write_text(mac.brewfile)
     assert cli.main(["diff", str(mac.folder), "--only", "brew"]) == 0

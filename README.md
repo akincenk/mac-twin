@@ -18,6 +18,8 @@ People who set up more than one Mac (a new laptop, a work and a home machine, a 
 | `dotfiles` | `dotfiles/<path>`            | files you list, relative to `~`          |
 | `mas`      | `mas.txt` (`<id> <name>`)    | `mas list`, if `mas` is installed        |
 
+Current Homebrew writes more than formulae, casks and taps into a Brewfile: it also lists VS Code extensions, global npm packages, uv tools, and Go and Cargo packages when it finds them (seen with Homebrew 7.0; `brew bundle dump --help` shows what your version supports). `diff` and `apply` cover those entries too. To leave a kind out, set Homebrew's own switch when you capture and compare, for example `HOMEBREW_BUNDLE_DUMP_NO_NPM=1 mac-twin capture ~/my-mac`.
+
 App Store apps live in their own file so you can skip them with `--only` on a Mac where you are not signed in to the App Store.
 
 ## Stack
