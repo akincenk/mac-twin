@@ -80,7 +80,8 @@ Dotfile paths are relative to your home folder; a leading `~/` is fine (`~/.vimr
 - Paths that usually hold credentials (`.ssh`, `.gnupg`, `.aws`, `.netrc`, `.npmrc`, `.pypirc`, `.kube`, Docker and GitHub CLI auth files) are refused.
 - Before `apply` overwrites a dotfile or imports a settings domain it saves the old one in `~/.mac-twin-backup/<timestamp>/`.
 - Commands are run without a shell, and defaults domain names are checked against a strict pattern.
-- Settings exports and dotfiles can still contain personal data (paths with your user name, tokens in a `.zshrc`). Read the folder, or run a scanner such as `gitleaks dir ~/my-mac`, before you push it anywhere public.
+- `capture` does not save a dotfile, settings export or Brewfile with a line that looks like a private key, an access token, a password or a URL with a password in it. It prints the line number and the kind, never the value. `--force` saves such files anyway. In settings exports only known token formats are recognised, not plain passwords.
+- That check knows a small set of formats, so files can still contain secrets it missed, and personal data such as paths with your user name. Read the folder, or run a scanner such as `gitleaks dir ~/my-mac`, before you push it anywhere public.
 
 ## Develop
 
