@@ -98,6 +98,7 @@ def test_apply_dry_run_changes_nothing(mac, capsys):
 BUNDLE_MISSING = (
     "brew bundle can't satisfy your Brewfile's dependencies.\n"
     "→ Formula hello needs to be installed or updated.\n"
+    "Satisfy missing dependencies with `brew bundle install`.\n"
 )
 
 
@@ -109,6 +110,8 @@ def test_apply_dry_run_lists_missing_brew_packages(mac, capsys):
 
     out = capsys.readouterr().out
     assert "Formula hello needs to be installed" in out
+    assert "would run brew bundle install --no-upgrade" in out
+    assert "`brew bundle install`" not in out
     assert "nothing to install" not in out
     assert ["brew", "bundle", "check", "--file", str(mac.folder / "Brewfile"), "--verbose", "--no-upgrade"] in mac.calls
     assert not any(c[:3] == ["brew", "bundle", "install"] for c in mac.calls)
@@ -180,7 +183,7 @@ def save_dock(mac, values):
 
 
 def test_apply_skips_defaults_that_already_match(mac, capsys):
-    save_dock(mac, dict(mac.defaults["com.apple.dock"]))
+    save_dock(mac, {"tilesize": 48})  # the extra autohide key on this Mac is not something apply can change
 
     assert cli.main(["apply", str(mac.folder), "--only", "defaults", "--dry-run"]) == 0
     assert "com.apple.dock" not in capsys.readouterr().out
