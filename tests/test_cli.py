@@ -1,6 +1,7 @@
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,7 +68,8 @@ def test_capture_writes_everything(mac):
 
     f = mac.folder
     assert 'brew "git"' in (f / "Brewfile").read_text()
-    assert ["brew", "bundle", "dump", "--file", str(f / "Brewfile"), "--force", "--no-mas"] in mac.calls
+    [dump] = [c for c in mac.calls if c[:3] == ["brew", "bundle", "dump"]]
+    assert dump[-2:] == ["--force", "--no-mas"]
     assert plistlib.loads((f / "defaults/com.apple.dock.plist").read_bytes())["tilesize"] == 48
     assert (f / "dotfiles/.zshrc").read_text() == "export EDITOR=vim\n"
     assert (f / "dotfiles/.config/git/ignore").read_text() == ".DS_Store\n"
@@ -77,6 +79,75 @@ def test_capture_writes_everything(mac):
 def test_capture_skips_missing_dotfile(mac, capsys):
     assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
     assert "skip: ~/.zshrc is not a file" in capsys.readouterr().out
+
+
+# Made up, and put together here so that secret scanners do not flag this file.
+FAKE_TOKEN = "ghp_" + "a1B2" * 9
+
+
+@pytest.mark.parametrize("line, kind", [
+    ("-----BEGIN OPENSSH " + "PRIVATE KEY-----", "a private key"),
+    (f"alias gh='GH={FAKE_TOKEN} gh'", "a GitHub token"),
+    ("//registry.npmjs.org/:_authToken=npm_" + "a1B2" * 9, "an npm token"),
+    ("aws_access_key_id = AKIA" + "A1B2" * 4, "an AWS access key"),
+    ("export OPENAI=sk-" + "proj-a1B2" * 4, "an API key"),
+    ("[url \"https://me:" + "hunter22@example.com/\"]", "a URL with a password"),
+    ("export DB_PASSWORD=" + "'hunter22'", "a password or token"),
+    ('"api_key": "' + 'hunter22"', "a password or token"),
+])
+def test_find_secret(line, kind):
+    assert cli.find_secret(f"first\n{line}\n".encode()) == f"line 2 looks like {kind}"
+
+
+@pytest.mark.parametrize("line", [
+    "export GITHUB_TOKEN=$(gh auth token)",
+    'export API_KEY="$WORK_API_KEY_2"',
+    "export TOKEN=op://vault/item1/field",
+    "password_command = security find-generic-password -s mail1",
+    "secret=~/.config/key1.txt",
+    "set tokens: 4096",
+    "git clone https://github.com/akincenk/mac-twin.git",
+    "git remote add o ssh://git@example.com:2222/repo.git",
+    "url = https://user:$TOKEN@example.com/",
+    "disk-image-tool-2026-with-a-long-name",
+])
+def test_find_secret_lets_references_pass(line):
+    assert cli.find_secret(line.encode()) is None
+
+
+@pytest.mark.parametrize("text", ["sk-", "token=", "://a:"])
+def test_find_secret_is_fast_on_long_lines(text):
+    start = time.perf_counter()
+    assert cli.find_secret(text.encode() * 100_000) is None
+    assert time.perf_counter() - start < 5  # unbounded look-aheads take far longer
+
+
+def test_capture_skips_files_with_secrets(mac, capsys):
+    (mac.home / ".zshrc").write_text(f"export EDITOR=vim\nexport GH={FAKE_TOKEN}\n")
+    mac.defaults["com.apple.dock"]["sync"] = FAKE_TOKEN
+    mac.brewfile += f'tap "me/tools", "https://me:{FAKE_TOKEN}@github.com/me/tools"\n'
+
+    assert cli.main(["capture", str(mac.folder), "--only", "brew,defaults,dotfiles"]) == 0
+
+    out = capsys.readouterr().out
+    assert "skip: ~/.zshrc not saved, line 2 looks like a GitHub token (--force saves it anyway)\n" in out
+    assert "skip: Brewfile not saved" in out and "skip: defaults com.apple.dock not saved" in out
+    assert FAKE_TOKEN not in out
+    assert [p.name for p in mac.folder.rglob("*") if p.is_file()] == [cli.CONFIG_NAME]
+
+    assert cli.main(["capture", str(mac.folder), "--only", "brew,defaults,dotfiles", "--force"]) == 0
+    assert FAKE_TOKEN in (mac.folder / "dotfiles/.zshrc").read_text()
+    assert FAKE_TOKEN in (mac.folder / "Brewfile").read_text()
+    assert (mac.folder / "defaults/com.apple.dock.plist").is_file()
+
+
+def test_skipped_file_keeps_the_earlier_capture(mac, capsys):
+    (mac.home / ".zshrc").write_text("old\n")
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    (mac.home / ".zshrc").write_text(f"GH={FAKE_TOKEN}\n")
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert "from an earlier capture is unchanged" in capsys.readouterr().out
+    assert (mac.folder / "dotfiles/.zshrc").read_text() == "old\n"
 
 
 def test_apply_dry_run_changes_nothing(mac, capsys):

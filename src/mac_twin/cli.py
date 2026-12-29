@@ -27,6 +27,24 @@ SECRET_PATHS = (
     ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".pypirc",
     ".docker/config.json", ".config/gh/hosts.yml",
 )
+# Lines that look like a credential. Known token formats, plus NAME=value where the name says it is one.
+# The value needs a digit and must not be a reference ($VAR, `command`, a path, op://...), so that settings
+# such as `password_command = security` or `GITHUB_TOKEN=$(gh auth token)` pass.
+# Look-aheads are bounded, so a long line of repeated text cannot make the scan crawl.
+SECRET_PATTERNS = (
+    ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY")),
+    ("a GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40})")),
+    ("a GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20}")),
+    ("an npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}")),
+    ("a Slack token", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{10}")),
+    ("an AWS access key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+    ("a Google API key", re.compile(r"\bAIza[A-Za-z0-9_-]{35}")),
+    ("an API key", re.compile(r"\b[sr]k[-_](?=[A-Za-z_-]{0,40}\d)[A-Za-z0-9_-]{20}")),
+    ("a URL with a password", re.compile(r"://[^\s/:@]*:(?![$<{])[^\s/@]+@")),
+    ("a password or token", re.compile(
+        r"(?:token|secret|passw(?:or)?d|(?:api|access|secret)[_-]?key)[\"']?\s*[=:]\s*[\"']?"
+        r"(?![$`(/~<{]|op://)(?=[^\s\"']{0,100}\d)[^\s\"']{8}", re.IGNORECASE)),
+)
 SECTIONS = ("brew", "defaults", "dotfiles", "mas")
 BACKUP_DIR = ".mac-twin-backup"
 # Inside a backup folder: what restore needs besides the overwritten dotfiles.
@@ -107,8 +125,31 @@ def brewfile_lines(text: str) -> set[str]:
     return {ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")}
 
 
-def dump_brewfile(dest: Path) -> None:
-    run(["brew", "bundle", "dump", "--file", str(dest), "--force", "--no-mas"])
+def dump_brewfile() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "Brewfile"
+        run(["brew", "bundle", "dump", "--file", str(dest), "--force", "--no-mas"])
+        return dest.read_text()
+
+
+def find_secret(data: bytes) -> str | None:
+    """Where the first line that looks like a credential is and what it looks like, never the value itself."""
+    for number, line in enumerate(data.decode(errors="replace").splitlines(), 1):
+        for kind, pattern in SECRET_PATTERNS:
+            if pattern.search(line):
+                return f"line {number} looks like {kind}"
+    return None
+
+
+def save(dest: Path, data: bytes, label: str, force: bool) -> None:
+    """Write one captured file, unless it seems to hold a credential."""
+    if not force and (found := find_secret(data)):
+        kept = f"; {dest} from an earlier capture is unchanged" if dest.exists() else ""
+        print(f"skip: {label} not saved, {found} (--force saves it anyway){kept}")
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    print(f"captured {label}")
 
 
 def export_defaults(domain: str) -> dict:
@@ -135,28 +176,22 @@ def cmd_init(folder: Path) -> int:
     return 0
 
 
-def cmd_capture(folder: Path, only: set[str]) -> int:
+def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
     domains, dotfiles = load_config(folder)
     home = Path.home()
     if "brew" in only and available("brew"):
-        dump_brewfile(folder / "Brewfile")
-        print("captured Brewfile")
+        save(folder / "Brewfile", dump_brewfile().encode(), "Brewfile", force)
     if "defaults" in only:
-        (folder / "defaults").mkdir(exist_ok=True)
         for d in domains:
             out = run(["defaults", "export", d, "-"], text=False).stdout
-            (folder / "defaults" / f"{d}.plist").write_bytes(out)
-            print(f"captured defaults {d}")
+            save(folder / "defaults" / f"{d}.plist", out, f"defaults {d}", force)
     if "dotfiles" in only:
         for rel in dotfiles:
             src = home / rel
             if not src.is_file():
                 print(f"skip: ~/{rel} is not a file")
                 continue
-            dest = folder / "dotfiles" / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dest)
-            print(f"captured ~/{rel}")
+            save(folder / "dotfiles" / rel, src.read_bytes(), f"~/{rel}", force)
     if "mas" in only and available("mas"):
         apps = parse_mas_list(run(["mas", "list"]).stdout)
         (folder / "mas.txt").write_text("".join(f"{i} {n}\n" for i, n in sorted(apps.items())))
@@ -392,10 +427,7 @@ def cmd_diff(folder: Path, only: set[str]) -> int:
     changes = 0
     brewfile = folder / "Brewfile"
     if "brew" in only and brewfile.is_file() and available("brew"):
-        with tempfile.TemporaryDirectory() as tmp:
-            current = Path(tmp) / "Brewfile"
-            dump_brewfile(current)
-            here = brewfile_lines(current.read_text())
+        here = brewfile_lines(dump_brewfile())
         saved = brewfile_lines(brewfile.read_text())
         for ln in sorted(saved - here):
             print(f"brew + {ln}")
@@ -445,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
         if name != "init":
             p.add_argument("--only", default=",".join(SECTIONS),
                            help=f"comma-separated sections: {','.join(SECTIONS)}")
+        if name == "capture":
+            p.add_argument("--force", action="store_true",
+                           help="also save files that seem to contain a password, token or private key")
         if name == "apply":
             p.add_argument("--dry-run", action="store_true", help="print what would change, change nothing")
             p.add_argument("-y", "--yes", action="store_true", help="apply without asking for confirmation")
@@ -468,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unknown section(s): {', '.join(sorted(unknown))}")
     try:
         if args.command == "capture":
-            return cmd_capture(args.folder, only)
+            return cmd_capture(args.folder, only, args.force)
         if args.command == "apply":
             return cmd_apply(args.folder, only, args.dry_run, args.yes, args.upgrade)
         return cmd_diff(args.folder, only)
