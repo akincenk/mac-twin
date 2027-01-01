@@ -74,6 +74,13 @@ dotfiles = [".zshrc", ".gitconfig", ".config/git/ignore"]
 
 Dotfile paths are relative to your home folder; a leading `~/` is fine (`~/.vimrc` and `.vimrc` mean the same file).
 
+Many apps keep window positions and recent items among their settings, so `diff` is never quiet. List those keys per domain at the end of the file; `capture`, `diff` and `apply` then leave them alone. `*` matches anything, upper and lower case matter, and the domain needs the quotes:
+
+```toml
+[ignore]
+"com.apple.finder" = ["FXRecentFolders", "NSWindow Frame *"]
+```
+
 ## Safety
 
 - Dotfile paths must stay inside your home folder. Absolute paths and `..` are rejected.

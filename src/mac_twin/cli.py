@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import fnmatch
 import plistlib
 import re
 import shutil
@@ -20,6 +21,10 @@ DEFAULT_CONFIG = """\
 # What mac-twin captures. Dotfile paths are relative to your home folder.
 domains = ["com.apple.dock", "com.apple.finder"]
 dotfiles = [".zshrc", ".gitconfig"]
+
+# Settings that change all the time can be left out, per domain (* matches anything):
+# [ignore]
+# "com.apple.finder" = ["FXRecentFolders", "NSWindow Frame *"]
 """
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Files that usually hold credentials. mac-twin refuses to copy them into a folder meant for git.
@@ -83,7 +88,7 @@ def check_dotfile(rel: object) -> str:
     return norm
 
 
-def load_config(folder: Path) -> tuple[list[str], list[str]]:
+def load_config(folder: Path) -> tuple[list[str], list[str], dict[str, list[str]]]:
     path = folder / CONFIG_NAME
     if not path.is_file():
         raise ConfigError(f"{path} not found; run 'mac-twin init {folder}' first")
@@ -98,7 +103,19 @@ def load_config(folder: Path) -> tuple[list[str], list[str]]:
     for d in domains:
         if not isinstance(d, str) or not DOMAIN_RE.match(d):
             raise ConfigError(f"invalid defaults domain: {d!r}")
-    return domains, [check_dotfile(f) for f in dotfiles]
+    ignore = data.get("ignore", {})
+    if not isinstance(ignore, dict):
+        raise ConfigError(f"{path}: ignore must be a table, [ignore]")
+    for d, keys in ignore.items():
+        if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+            raise ConfigError(f'{path}: write [ignore] entries as "com.apple.dock" = ["key", ...], with the quotes')
+        if d not in domains:
+            raise ConfigError(f"{path}: [ignore] has {d}, which is not in domains")
+    return domains, [check_dotfile(f) for f in dotfiles], ignore
+
+
+def without_ignored(values: dict, patterns: list[str]) -> dict:
+    return {k: v for k, v in values.items() if not any(fnmatch.fnmatchcase(k, p) for p in patterns)}
 
 
 def parse_mas_list(output: str) -> dict[str, str]:
@@ -177,13 +194,15 @@ def cmd_init(folder: Path) -> int:
 
 
 def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
-    domains, dotfiles = load_config(folder)
+    domains, dotfiles, ignore = load_config(folder)
     home = Path.home()
     if "brew" in only and available("brew"):
         save(folder / "Brewfile", dump_brewfile().encode(), "Brewfile", force)
     if "defaults" in only:
         for d in domains:
             out = run(["defaults", "export", d, "-"], text=False).stdout
+            if d in ignore:
+                out = plistlib.dumps(without_ignored(plistlib.loads(out), ignore[d]))
             save(folder / "defaults" / f"{d}.plist", out, f"defaults {d}", force)
     if "dotfiles" in only:
         for rel in dotfiles:
@@ -201,7 +220,7 @@ def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
 
 def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tuple[str, Callable[[], object]]]:
     """Work out what apply would change; return (description, action) pairs. Changes nothing."""
-    domains, dotfiles = load_config(folder)
+    domains, dotfiles, ignore = load_config(folder)
     home = Path.home()
     steps: list[tuple[str, Callable[[], object]]] = []
     backup_root = new_backup_root()
@@ -226,9 +245,15 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
                 print(f"skip: {plist} missing")
                 continue
             current = export_defaults(d)
-            if current | plistlib.loads(plist.read_bytes()) == current:  # import merges, so extra keys here stay
+            saved = plistlib.loads(plist.read_bytes())
+            wanted = without_ignored(saved, ignore.get(d, []))
+            if current | wanted == current:  # import merges, so extra keys here stay
                 continue
-            steps.append((f"import defaults {d}", lambda d=d, plist=plist: import_defaults(d, plist, [], backup_root)))
+            if wanted == saved:
+                action = lambda d=d, plist=plist: import_defaults(d, plist, [], backup_root)
+            else:  # captured before the key was ignored
+                action = lambda d=d, wanted=wanted: import_values(d, wanted, [], backup_root)
+            steps.append((f"import defaults {d}", action))
     if "dotfiles" in only:
         for rel in dotfiles:
             src = folder / "dotfiles" / rel
@@ -290,10 +315,10 @@ def import_defaults(domain: str, plist: Path, remove: list[str], backup_root: Pa
         run(["defaults", "delete", domain, key])
 
 
-def undo_defaults(domain: str, put_back: dict, remove: list[str], backup_root: Path) -> None:
+def import_values(domain: str, values: dict, remove: list[str], backup_root: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        plist = Path(tmp) / "put-back.plist"
-        plist.write_bytes(plistlib.dumps(put_back))
+        plist = Path(tmp) / "values.plist"
+        plist.write_bytes(plistlib.dumps(values))
         import_defaults(domain, plist, remove, backup_root)
 
 
@@ -401,7 +426,7 @@ def cmd_restore(name: str | None, dry_run: bool, yes: bool) -> int:
         put_back, remove = plan_undo_defaults(src_root, d)
         if put_back or remove:
             steps.append((f"restore defaults {d} ({len(put_back) + len(remove)} setting(s))",
-                          lambda d=d, put_back=put_back, remove=remove: undo_defaults(d, put_back, remove, backup_root)))
+                          lambda d=d, put_back=put_back, remove=remove: import_values(d, put_back, remove, backup_root)))
     if not steps:
         print(f"nothing left to restore from {name}")
         return 0
@@ -422,7 +447,7 @@ def diff_dicts(a: dict, b: dict) -> list[str]:
 
 
 def cmd_diff(folder: Path, only: set[str]) -> int:
-    domains, dotfiles = load_config(folder)
+    domains, dotfiles, ignore = load_config(folder)
     home = Path.home()
     changes = 0
     brewfile = folder / "Brewfile"
@@ -439,8 +464,8 @@ def cmd_diff(folder: Path, only: set[str]) -> int:
             plist = folder / "defaults" / f"{d}.plist"
             if not plist.is_file():
                 continue
-            saved = plistlib.loads(plist.read_bytes())
-            current = export_defaults(d)
+            saved, current = (without_ignored(values, ignore.get(d, []))
+                              for values in (plistlib.loads(plist.read_bytes()), export_defaults(d)))
             lines = diff_dicts(saved, current)
             if lines:
                 print(f"defaults {d}:")
