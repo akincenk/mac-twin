@@ -329,6 +329,54 @@ def test_diff_clean_returns_zero(mac):
     assert cli.main(["diff", str(mac.folder), "--only", "brew"]) == 0
 
 
+def ignore(mac, line):
+    (mac.folder / cli.CONFIG_NAME).write_text(f'domains = ["com.apple.dock"]\n[ignore]\n{line}\n')
+
+
+def test_ignored_keys_are_not_captured_or_compared(mac, capsys):
+    dock = mac.defaults["com.apple.dock"]
+    dock.update({"recent-apps": ["a"], "NSWindow Frame main": "0 0 10 10"})
+    ignore(mac, '"com.apple.dock" = ["recent-apps", "NSWindow Frame *"]')
+    assert cli.main(["capture", str(mac.folder), "--only", "defaults"]) == 0
+    saved = plistlib.loads((mac.folder / "defaults/com.apple.dock.plist").read_bytes())
+    assert saved == {"autohide": True, "tilesize": 48}
+
+    dock.update({"recent-apps": ["b"], "NSWindow Frame main": "5 5 10 10"})
+    assert cli.main(["diff", str(mac.folder), "--only", "defaults"]) == 0
+    dock["tilesize"] = 64
+    capsys.readouterr()
+    assert cli.main(["diff", str(mac.folder), "--only", "defaults"]) == 1
+    assert capsys.readouterr().out == "defaults com.apple.dock:\n  ~ tilesize: 64 -> 48\n1 difference(s)\n"
+
+
+def test_apply_leaves_ignored_keys_from_an_older_capture_alone(mac, capsys):
+    dock = mac.defaults["com.apple.dock"]
+    dock["recent-apps"] = ["old"]
+    assert cli.main(["capture", str(mac.folder), "--only", "defaults"]) == 0
+    dock["recent-apps"] = ["new"]
+    ignore(mac, '"com.apple.dock" = ["recent-apps"]')
+    assert cli.main(["diff", str(mac.folder), "--only", "defaults"]) == 0
+    capsys.readouterr()
+    assert cli.main(["apply", str(mac.folder), "--only", "defaults"]) == 0
+    assert capsys.readouterr().out == "nothing to apply\n"
+
+    dock["tilesize"] = 64
+    assert cli.main(["apply", str(mac.folder), "--only", "defaults", "--yes"]) == 0
+    assert dock == {"autohide": True, "tilesize": 48, "recent-apps": ["new"]}
+
+
+@pytest.mark.parametrize("line, message", [
+    ('com.apple.dock = ["a"]', "with the quotes"),
+    ('"com.apple.dock" = "a"', "with the quotes"),
+    ('"com.apple.dock" = [1]', "with the quotes"),
+    ('"com.apple.finder" = ["a"]', "not in domains"),
+])
+def test_rejects_bad_ignore_table(mac, line, message, capsys):
+    ignore(mac, line)
+    assert cli.main(["diff", str(mac.folder)]) == 2
+    assert message in capsys.readouterr().err
+
+
 def test_dotfile_with_home_prefix(mac):
     (mac.folder / cli.CONFIG_NAME).write_text('dotfiles = ["~/.vimrc"]\n')
     (mac.home / ".vimrc").write_text("set number\n")
