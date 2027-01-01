@@ -453,14 +453,15 @@ def test_secret_folder_under_another_name_is_refused(mac, entry, capsys):
     assert "refusing" in capsys.readouterr().err
 
 
-def test_symlinked_folder_is_checked_by_its_real_path(mac):
-    (mac.home / ".docker").mkdir()
-    (mac.home / ".docker/config.json").write_text("{}")
-    (mac.home / ".docker/daemon.json").write_text("{}")
-    (mac.home / "whale").symlink_to(mac.home / ".docker")
-    (mac.folder / cli.CONFIG_NAME).write_text('dotfiles = ["whale"]\n')
+@pytest.mark.parametrize("real, entry", [(".docker", "whale"), ("stow/docker", ".docker")])
+def test_symlinked_folder_is_checked_by_both_names(mac, real, entry):
+    (mac.home / real).mkdir(parents=True)
+    (mac.home / real / "config.json").write_text("{}")
+    (mac.home / real / "daemon.json").write_text("{}")
+    (mac.home / entry).symlink_to(mac.home / real)
+    (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
     assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
-    assert [p.name for p in (mac.folder / "dotfiles/whale").iterdir()] == ["daemon.json"]
+    assert [p.name for p in (mac.folder / "dotfiles" / entry).iterdir()] == ["daemon.json"]
 
 
 def test_capture_leaves_out_the_setup_folder_itself(mac, nvim):

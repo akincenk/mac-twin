@@ -148,7 +148,7 @@ def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = 
                 continue
             if path.is_symlink():
                 print(f"skip: {path} is a symlink")
-            elif holds_secrets((top / path.relative_to(root / entry)).as_posix()):
+            elif holds_secrets(rel) or holds_secrets((top / path.relative_to(root / entry)).as_posix()):
                 print(f"skip: {path} usually contains secrets")
             elif path.is_dir():
                 if skip is None or path.resolve() != skip.resolve():
