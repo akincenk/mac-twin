@@ -394,6 +394,115 @@ def test_rejects_unsafe_dotfiles(mac, entry, capsys):
     assert "error:" in capsys.readouterr().err
 
 
+@pytest.fixture
+def nvim(mac):
+    """A dotfile folder with things that must not be captured."""
+    (mac.folder / cli.CONFIG_NAME).write_text(
+        'dotfiles = [".config/"]\nexclude = ["*.log", "undo/", ".config/nvim/lazy-lock.json"]\n')
+    for rel, text in {
+        "nvim/init.lua": "vim.o.nu = true\n", "nvim/lua/keys.lua": "-- keys\n", "nvim/lazy-lock.json": "{}",
+        "nvim/debug.log": "x", "nvim/undo/a": "x", "nvim/.git/config": "x", "nvim/.DS_Store": "x",
+        "gh/hosts.yml": "x", "gh/config.yml": "editor: vim\n", "app/env": f"GH={FAKE_TOKEN}\n",
+    }.items():
+        path = mac.home / ".config" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (mac.home / ".ssh").mkdir()
+    (mac.home / ".ssh/id").write_text("x")
+    (mac.home / ".config/keys").symlink_to(mac.home / ".ssh")
+    (mac.home / ".config/id").symlink_to(mac.home / ".ssh/id")
+    return mac.home / ".config/nvim"
+
+
+def captured(mac):
+    root = mac.folder / "dotfiles/.config"
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+
+def test_capture_folder(mac, nvim, capsys):
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert captured(mac) == ["gh/config.yml", "nvim/init.lua", "nvim/lua/keys.lua"]
+    out = capsys.readouterr().out
+    assert ".config/gh/hosts.yml usually contains secrets" in out and "~/.config/app/env not saved, line 1" in out
+    assert "keys is a symlink" in out and "id is a symlink" in out and FAKE_TOKEN not in out
+
+    (nvim / "lua/keys.lua").unlink()
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert "lua/keys.lua is no longer on this Mac" in capsys.readouterr().out
+    assert "nvim/lua/keys.lua" in captured(mac)
+
+
+def test_capture_folder_leaves_out_credential_files_at_any_depth(mac, nvim, capsys):
+    for rel in ("old/.aws/credentials", "old/.SSH/id", "work/.netrc", "old/.Docker/config.json"):
+        path = mac.home / ".config" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("machine x password hunter\n")
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert captured(mac) == ["gh/config.yml", "nvim/init.lua", "nvim/lua/keys.lua"]
+    assert "old/.aws usually contains secrets" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("entry", [".SSH", ".Aws/credentials", "innocent", "innocent/id", "work/.npmrc", "outside"])
+def test_secret_folder_under_another_name_is_refused(mac, entry, capsys):
+    (mac.home / ".ssh").mkdir()
+    (mac.home / "innocent").symlink_to(mac.home / ".ssh")
+    (mac.home.parent / "disk/.aws").mkdir(parents=True)
+    (mac.home / "outside").symlink_to(mac.home.parent / "disk/.aws")
+    (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 2
+    assert "refusing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("real, entry", [(".docker", "whale"), ("stow/docker", ".docker")])
+def test_symlinked_folder_is_checked_by_both_names(mac, real, entry):
+    (mac.home / real).mkdir(parents=True)
+    (mac.home / real / "config.json").write_text("{}")
+    (mac.home / real / "daemon.json").write_text("{}")
+    (mac.home / entry).symlink_to(mac.home / real)
+    (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert [p.name for p in (mac.folder / "dotfiles" / entry).iterdir()] == ["daemon.json"]
+
+
+def test_capture_leaves_out_the_setup_folder_itself(mac, nvim):
+    inside = mac.home / ".config/my-mac"
+    inside.mkdir()
+    (inside / cli.CONFIG_NAME).write_text('dotfiles = [".config"]\n')
+    for _ in range(2):
+        assert cli.main(["capture", str(inside), "--only", "dotfiles"]) == 0
+    assert not (inside / "dotfiles/.config/my-mac").exists()
+
+
+def test_diff_apply_and_restore_folder(mac, nvim, capsys):
+    only = ["--only", "dotfiles"]
+    cli.main(["capture", str(mac.folder), *only])
+    (mac.home / ".config/app/env").unlink()
+    assert cli.main(["diff", str(mac.folder), *only]) == 0
+
+    (nvim / "init.lua").write_text("changed\n")
+    (nvim / "lua/keys.lua").unlink()
+    (nvim / "lua/new.lua").write_text("mine\n")
+    capsys.readouterr()
+    assert cli.main(["diff", str(mac.folder), *only]) == 1
+    out = capsys.readouterr().out
+    assert "only on this Mac: ~/.config/nvim/lua/new.lua\n" in out and "3 difference(s)" in out
+
+    assert cli.main(["apply", str(mac.folder), *only, "--yes"]) == 0
+    assert (nvim / "init.lua").read_text() == "vim.o.nu = true\n"
+    assert (nvim / "lua/keys.lua").is_file() and (nvim / "lua/new.lua").read_text() == "mine\n"
+
+    [backup] = [p.name for p in (mac.home / ".mac-twin-backup").iterdir()]
+    assert cli.main(["restore", backup, "--yes"]) == 0
+    assert (nvim / "init.lua").read_text() == "changed\n" and not (nvim / "lua/keys.lua").exists()
+
+
+@pytest.mark.parametrize("value", ['"*.log"', '[1]', '[""]', '["/"]'])
+def test_rejects_bad_exclude(mac, value, capsys):
+    (mac.folder / cli.CONFIG_NAME).write_text(f"exclude = {value}\n")
+    assert cli.main(["diff", str(mac.folder)]) == 2
+    assert "exclude must be a list" in capsys.readouterr().err
+
+
 def test_rejects_bad_domain(mac):
     (mac.folder / cli.CONFIG_NAME).write_text('domains = ["com.apple.dock; rm -rf ~"]\n')
     assert cli.main(["capture", str(mac.folder)]) == 2

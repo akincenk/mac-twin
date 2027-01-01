@@ -4,7 +4,6 @@ Planned work after the first version. Estimates are rough. Each item has a GitHu
 
 | # | Item | Estimate |
 |---|------|----------|
-| 4 | Dotfile directories: allow entries like `.config/nvim/` with an `exclude` list of glob patterns | 3 h |
 | 5 | `--link` mode: symlink dotfiles from the folder instead of copying, for people who edit them in the repo | 3 h |
 | 8 | Nested defaults diff: show changes inside dictionaries and arrays by key path instead of the whole value | 2 h |
 | 10 | Section for `pipx` packages (Homebrew already puts `npm -g` packages in the Brewfile) | 1 h |
@@ -14,13 +13,14 @@ Planned work after the first version. Estimates are rough. Each item has a GitHu
 | 14 | Packaging: build a wheel in CI on tags and publish a Homebrew tap formula | 2 h |
 | 15 | `status` command: one line per section with the number of differences, no details | 1.5 h |
 
-Total: about 19.5 hours.
+Total: about 16.5 hours.
 
 ## Done
 
 - #1 Confirm before `apply` (PR #23)
 - #2 `restore` command for dotfile backups
 - #3 `brew bundle check` through the shared `run` helper (PR #21)
+- #4 Folders in `dotfiles`, with an `exclude` list
 - #6 Secret check on capture, `--force` to save anyway
 - #7 `[ignore]` table for settings that change all the time
 - #9 VS Code extensions: no section of its own, current Homebrew writes them to the Brewfile

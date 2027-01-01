@@ -15,7 +15,7 @@ People who set up more than one Mac (a new laptop, a work and a home machine, a 
 |------------|------------------------------|------------------------------------------|
 | `brew`     | `Brewfile`                   | `brew bundle dump --no-mas`              |
 | `defaults` | `defaults/<domain>.plist`    | `defaults export <domain> -` (XML plist) |
-| `dotfiles` | `dotfiles/<path>`            | files you list, relative to `~`          |
+| `dotfiles` | `dotfiles/<path>`            | files and folders you list, relative to `~` |
 | `mas`      | `mas.txt` (`<id> <name>`)    | `mas list`, if `mas` is installed        |
 
 Current Homebrew writes more than formulae, casks and taps into a Brewfile: it also lists VS Code extensions, global npm packages, uv tools, and Go and Cargo packages when it finds them (seen with Homebrew 7.0; `brew bundle dump --help` shows what your version supports). `diff` and `apply` cover those entries too. To leave a kind out, set Homebrew's own switch when you capture and compare, for example `HOMEBREW_BUNDLE_DUMP_NO_NPM=1 mac-twin capture ~/my-mac`.
@@ -69,10 +69,13 @@ mac-twin restore 20261204-140044            # ask once, then undo it
 
 ```toml
 domains = ["com.apple.dock", "com.apple.finder"]
-dotfiles = [".zshrc", ".gitconfig", ".config/git/ignore"]
+dotfiles = [".zshrc", ".gitconfig", ".config/nvim"]
+exclude = ["*.log", "cache", ".config/nvim/lazy-lock.json"]
 ```
 
 Dotfile paths are relative to your home folder; a leading `~/` is fine (`~/.vimrc` and `.vimrc` mean the same file).
+
+A folder in the list stands for every file below it. `exclude` leaves out files and folders by name or by path from `~`; `.git`, `.DS_Store` and symlinks inside the folder are always left out. Every file goes through the same credential checks as a single dotfile. When a file is gone from this Mac, `capture` tells you but does not delete the saved copy. `diff` lists files that exist only on this Mac, and `apply` leaves them alone. Only the content is saved, so a script in such a folder needs `chmod +x` again on a new Mac.
 
 Many apps keep window positions and recent items among their settings, so `diff` is never quiet. List those keys per domain at the end of the file; `capture`, `diff` and `apply` then leave them alone. `*` matches anything, upper and lower case matter, and the domain needs the quotes:
 

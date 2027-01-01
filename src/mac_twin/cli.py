@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import fnmatch
+import os
 import plistlib
 import re
 import shutil
@@ -20,7 +21,9 @@ CONFIG_NAME = "mac-twin.toml"
 DEFAULT_CONFIG = """\
 # What mac-twin captures. Dotfile paths are relative to your home folder.
 domains = ["com.apple.dock", "com.apple.finder"]
+# A folder such as ".config/nvim" takes every file in it, except names or paths that match `exclude`.
 dotfiles = [".zshrc", ".gitconfig"]
+exclude = ["*.log", "cache"]
 
 # Settings that change all the time can be left out, per domain (* matches anything):
 # [ignore]
@@ -50,6 +53,8 @@ SECRET_PATTERNS = (
         r"(?:token|secret|passw(?:or)?d|(?:api|access|secret)[_-]?key)[\"']?\s*[=:]\s*[\"']?"
         r"(?![$`(/~<{]|op://)(?=[^\s\"']{0,100}\d)[^\s\"']{8}", re.IGNORECASE)),
 )
+# Never taken from a dotfile folder: a nested .git would break the git repository the setup folder lives in.
+ALWAYS_EXCLUDED = (".git", ".DS_Store")
 SECTIONS = ("brew", "defaults", "dotfiles", "mas")
 BACKUP_DIR = ".mac-twin-backup"
 # Inside a backup folder: what restore needs besides the overwritten dotfiles.
@@ -72,6 +77,11 @@ def run(cmd: list[str], text: bool = True, ok: tuple[int, ...] = (0,)) -> subpro
     return res
 
 
+def holds_secrets(path: str) -> bool:
+    """True if a SECRET_PATHS name is anywhere in the path. The disk of a Mac usually ignores case, so .SSH is .ssh."""
+    return any(f"/{s}/" in f"/{path.casefold()}/" for s in SECRET_PATHS)
+
+
 def check_dotfile(rel: object) -> str:
     if not isinstance(rel, str) or not rel.strip():
         raise ConfigError(f"dotfile entry must be a non-empty string: {rel!r}")
@@ -81,14 +91,14 @@ def check_dotfile(rel: object) -> str:
     if p.is_absolute() or ".." in p.parts:
         raise ConfigError(f"dotfile must be a path inside your home folder: {rel}")
     norm = p.as_posix()
-    if any(norm == s or norm.startswith(s + "/") for s in SECRET_PATHS):
+    if holds_secrets(norm):
         raise ConfigError(f"refusing {rel}: it usually contains secrets")
-    if p.parts[0] == RECORDS:
+    if p.parts[0].casefold() == RECORDS:
         raise ConfigError(f"refusing {rel}: mac-twin uses that name inside its backups")
     return norm
 
 
-def load_config(folder: Path) -> tuple[list[str], list[str], dict[str, list[str]]]:
+def load_config(folder: Path) -> tuple[list[str], list[str], list[str], dict[str, list[str]]]:
     path = folder / CONFIG_NAME
     if not path.is_file():
         raise ConfigError(f"{path} not found; run 'mac-twin init {folder}' first")
@@ -103,6 +113,9 @@ def load_config(folder: Path) -> tuple[list[str], list[str], dict[str, list[str]
     for d in domains:
         if not isinstance(d, str) or not DOMAIN_RE.match(d):
             raise ConfigError(f"invalid defaults domain: {d!r}")
+    exclude = data.get("exclude", [])
+    if not isinstance(exclude, list) or not all(isinstance(p, str) and p.strip("/") for p in exclude):
+        raise ConfigError(f"{path}: exclude must be a list of names or glob patterns")
     ignore = data.get("ignore", {})
     if not isinstance(ignore, dict):
         raise ConfigError(f"{path}: ignore must be a table, [ignore]")
@@ -111,7 +124,39 @@ def load_config(folder: Path) -> tuple[list[str], list[str], dict[str, list[str]
             raise ConfigError(f'{path}: write [ignore] entries as "com.apple.dock" = ["key", ...], with the quotes')
         if d not in domains:
             raise ConfigError(f"{path}: [ignore] has {d}, which is not in domains")
-    return domains, [check_dotfile(f) for f in dotfiles], ignore
+    return domains, [check_dotfile(f) for f in dotfiles], [p.removeprefix("~/").rstrip("/") for p in exclude], ignore
+
+
+def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = None) -> list[str]:
+    """The files one dotfiles entry stands for, relative to root: itself, or every file below it if it is a folder.
+
+    Symlinks inside a folder are not followed. `skip` is a folder to leave out (the setup folder itself).
+    """
+    top = (root / entry).resolve()
+    if holds_secrets(top.as_posix()):  # the entry itself may be a symlink, for example to ~/.ssh
+        raise ConfigError(f"refusing {entry}: {top} usually contains secrets")
+    if not (root / entry).is_dir():
+        return [entry]
+    found = []
+    patterns = [*ALWAYS_EXCLUDED, *exclude]
+    for base, dirs, files in os.walk(root / entry):
+        keep = []
+        for name in sorted(dirs + files):
+            path = Path(base) / name
+            rel = path.relative_to(root).as_posix()
+            if any(fnmatch.fnmatchcase(name, p) or fnmatch.fnmatchcase(rel, p) for p in patterns):
+                continue
+            if path.is_symlink():
+                print(f"skip: {path} is a symlink")
+            elif holds_secrets(rel) or holds_secrets((top / path.relative_to(root / entry)).as_posix()):
+                print(f"skip: {path} usually contains secrets")
+            elif path.is_dir():
+                if skip is None or path.resolve() != skip.resolve():
+                    keep.append(name)
+            elif path.is_file():
+                found.append(rel)
+        dirs[:] = keep
+    return sorted(found)
 
 
 def without_ignored(values: dict, patterns: list[str]) -> dict:
@@ -194,7 +239,7 @@ def cmd_init(folder: Path) -> int:
 
 
 def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
-    domains, dotfiles, ignore = load_config(folder)
+    domains, dotfiles, exclude, ignore = load_config(folder)
     home = Path.home()
     if "brew" in only and available("brew"):
         save(folder / "Brewfile", dump_brewfile().encode(), "Brewfile", force)
@@ -205,12 +250,17 @@ def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
                 out = plistlib.dumps(without_ignored(plistlib.loads(out), ignore[d]))
             save(folder / "defaults" / f"{d}.plist", out, f"defaults {d}", force)
     if "dotfiles" in only:
-        for rel in dotfiles:
-            src = home / rel
-            if not src.is_file():
-                print(f"skip: ~/{rel} is not a file")
-                continue
-            save(folder / "dotfiles" / rel, src.read_bytes(), f"~/{rel}", force)
+        for entry in dotfiles:
+            here = dotfiles_in(home, entry, exclude, skip=folder)
+            for rel in here:
+                src = home / rel
+                if not src.is_file():
+                    print(f"skip: ~/{rel} is not a file")
+                    continue
+                save(folder / "dotfiles" / rel, src.read_bytes(), f"~/{rel}", force)
+            if (home / entry).is_dir() and (folder / "dotfiles" / entry).is_dir():
+                for rel in sorted(set(dotfiles_in(folder / "dotfiles", entry, exclude)) - set(here)):
+                    print(f"note: {folder / 'dotfiles' / rel} is no longer on this Mac; delete it if you do not want it back")
     if "mas" in only and available("mas"):
         apps = parse_mas_list(run(["mas", "list"]).stdout)
         (folder / "mas.txt").write_text("".join(f"{i} {n}\n" for i, n in sorted(apps.items())))
@@ -220,7 +270,7 @@ def cmd_capture(folder: Path, only: set[str], force: bool = False) -> int:
 
 def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tuple[str, Callable[[], object]]]:
     """Work out what apply would change; return (description, action) pairs. Changes nothing."""
-    domains, dotfiles, ignore = load_config(folder)
+    domains, dotfiles, exclude, ignore = load_config(folder)
     home = Path.home()
     steps: list[tuple[str, Callable[[], object]]] = []
     backup_root = new_backup_root()
@@ -255,7 +305,7 @@ def plan_apply(folder: Path, only: set[str], upgrade: bool = False) -> list[tupl
                 action = lambda d=d, wanted=wanted: import_values(d, wanted, [], backup_root)
             steps.append((f"import defaults {d}", action))
     if "dotfiles" in only:
-        for rel in dotfiles:
+        for rel in (rel for entry in dotfiles for rel in dotfiles_in(folder / "dotfiles", entry, exclude)):
             src = folder / "dotfiles" / rel
             dest = home / rel
             if not src.is_file():
@@ -447,7 +497,7 @@ def diff_dicts(a: dict, b: dict) -> list[str]:
 
 
 def cmd_diff(folder: Path, only: set[str]) -> int:
-    domains, dotfiles, ignore = load_config(folder)
+    domains, dotfiles, exclude, ignore = load_config(folder)
     home = Path.home()
     changes = 0
     brewfile = folder / "Brewfile"
@@ -472,7 +522,15 @@ def cmd_diff(folder: Path, only: set[str]) -> int:
                 print("\n".join(lines))
                 changes += len(lines)
     if "dotfiles" in only:
-        for rel in dotfiles:
+        captured: list[str] = []
+        for entry in dotfiles:
+            in_folder = dotfiles_in(folder / "dotfiles", entry, exclude)
+            if (folder / "dotfiles" / entry).is_dir() and (home / entry).is_dir():
+                for rel in sorted(set(dotfiles_in(home, entry, exclude, skip=folder)) - set(in_folder)):
+                    print(f"only on this Mac: ~/{rel}")
+                    changes += 1
+            captured += in_folder
+        for rel in captured:
             src = folder / "dotfiles" / rel
             if not src.is_file():
                 continue
