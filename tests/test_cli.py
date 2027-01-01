@@ -423,13 +423,32 @@ def test_capture_folder(mac, nvim, capsys):
     assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
     assert captured(mac) == ["gh/config.yml", "nvim/init.lua", "nvim/lua/keys.lua"]
     out = capsys.readouterr().out
-    assert "refusing .config/gh/hosts.yml" in out and "~/.config/app/env not saved, line 1" in out
+    assert ".config/gh/hosts.yml usually contains secrets" in out and "~/.config/app/env not saved, line 1" in out
     assert "keys is a symlink" in out and "id is a symlink" in out and FAKE_TOKEN not in out
 
     (nvim / "lua/keys.lua").unlink()
     assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
     assert "lua/keys.lua is no longer on this Mac" in capsys.readouterr().out
     assert "nvim/lua/keys.lua" in captured(mac)
+
+
+def test_capture_folder_leaves_out_credential_files_at_any_depth(mac, nvim, capsys):
+    for rel in ("old/.aws/credentials", "old/.SSH/id", "work/.netrc", "old/.Docker/config.json"):
+        path = mac.home / ".config" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("machine x password hunter\n")
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert captured(mac) == ["gh/config.yml", "nvim/init.lua", "nvim/lua/keys.lua"]
+    assert "old/.aws usually contains secrets" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("entry", [".SSH", ".Aws/credentials", "innocent"])
+def test_secret_folder_under_another_name_is_refused(mac, entry, capsys):
+    (mac.home / ".ssh").mkdir()
+    (mac.home / "innocent").symlink_to(mac.home / ".ssh")
+    (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 2
+    assert "refusing" in capsys.readouterr().err
 
 
 def test_capture_leaves_out_the_setup_folder_itself(mac, nvim):

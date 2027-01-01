@@ -86,9 +86,10 @@ def check_dotfile(rel: object) -> str:
     if p.is_absolute() or ".." in p.parts:
         raise ConfigError(f"dotfile must be a path inside your home folder: {rel}")
     norm = p.as_posix()
-    if any(norm == s or norm.startswith(s + "/") for s in SECRET_PATHS):
+    folded = norm.casefold()  # the disk of a Mac usually ignores case, so .SSH is .ssh
+    if any(folded == s or folded.startswith(s + "/") for s in SECRET_PATHS):
         raise ConfigError(f"refusing {rel}: it usually contains secrets")
-    if p.parts[0] == RECORDS:
+    if p.parts[0].casefold() == RECORDS:
         raise ConfigError(f"refusing {rel}: mac-twin uses that name inside its backups")
     return norm
 
@@ -127,6 +128,9 @@ def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = 
 
     Symlinks inside a folder are not followed. `skip` is a folder to leave out (the setup folder itself).
     """
+    top = (root / entry).resolve()
+    if top.is_relative_to(root.resolve()):  # the entry itself may be a symlink to ~/.ssh
+        check_dotfile(top.relative_to(root.resolve()).as_posix())
     if not (root / entry).is_dir():
         return [entry]
     found = []
@@ -140,14 +144,13 @@ def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = 
                 continue
             if path.is_symlink():
                 print(f"skip: {path} is a symlink")
+            elif any(f"/{s}/" in f"/{rel.casefold()}/" for s in SECRET_PATHS):  # at any depth
+                print(f"skip: {path} usually contains secrets")
             elif path.is_dir():
                 if skip is None or path.resolve() != skip.resolve():
                     keep.append(name)
             elif path.is_file():
-                try:
-                    found.append(check_dotfile(rel))
-                except ConfigError as e:
-                    print(f"skip: {e}")
+                found.append(rel)
         dirs[:] = keep
     return sorted(found)
 
