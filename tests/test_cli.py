@@ -442,13 +442,25 @@ def test_capture_folder_leaves_out_credential_files_at_any_depth(mac, nvim, caps
     assert "old/.aws usually contains secrets" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("entry", [".SSH", ".Aws/credentials", "innocent"])
+@pytest.mark.parametrize("entry", [".SSH", ".Aws/credentials", "innocent", "innocent/id", "work/.npmrc", "outside"])
 def test_secret_folder_under_another_name_is_refused(mac, entry, capsys):
     (mac.home / ".ssh").mkdir()
     (mac.home / "innocent").symlink_to(mac.home / ".ssh")
+    (mac.home.parent / "disk/.aws").mkdir(parents=True)
+    (mac.home / "outside").symlink_to(mac.home.parent / "disk/.aws")
     (mac.folder / cli.CONFIG_NAME).write_text(f'dotfiles = ["{entry}"]\n')
     assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 2
     assert "refusing" in capsys.readouterr().err
+
+
+def test_symlinked_folder_is_checked_by_its_real_path(mac):
+    (mac.home / ".docker").mkdir()
+    (mac.home / ".docker/config.json").write_text("{}")
+    (mac.home / ".docker/daemon.json").write_text("{}")
+    (mac.home / "whale").symlink_to(mac.home / ".docker")
+    (mac.folder / cli.CONFIG_NAME).write_text('dotfiles = ["whale"]\n')
+    assert cli.main(["capture", str(mac.folder), "--only", "dotfiles"]) == 0
+    assert [p.name for p in (mac.folder / "dotfiles/whale").iterdir()] == ["daemon.json"]
 
 
 def test_capture_leaves_out_the_setup_folder_itself(mac, nvim):

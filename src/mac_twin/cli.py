@@ -77,6 +77,11 @@ def run(cmd: list[str], text: bool = True, ok: tuple[int, ...] = (0,)) -> subpro
     return res
 
 
+def holds_secrets(path: str) -> bool:
+    """True if a SECRET_PATHS name is anywhere in the path. The disk of a Mac usually ignores case, so .SSH is .ssh."""
+    return any(f"/{s}/" in f"/{path.casefold()}/" for s in SECRET_PATHS)
+
+
 def check_dotfile(rel: object) -> str:
     if not isinstance(rel, str) or not rel.strip():
         raise ConfigError(f"dotfile entry must be a non-empty string: {rel!r}")
@@ -86,8 +91,7 @@ def check_dotfile(rel: object) -> str:
     if p.is_absolute() or ".." in p.parts:
         raise ConfigError(f"dotfile must be a path inside your home folder: {rel}")
     norm = p.as_posix()
-    folded = norm.casefold()  # the disk of a Mac usually ignores case, so .SSH is .ssh
-    if any(folded == s or folded.startswith(s + "/") for s in SECRET_PATHS):
+    if holds_secrets(norm):
         raise ConfigError(f"refusing {rel}: it usually contains secrets")
     if p.parts[0].casefold() == RECORDS:
         raise ConfigError(f"refusing {rel}: mac-twin uses that name inside its backups")
@@ -129,8 +133,8 @@ def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = 
     Symlinks inside a folder are not followed. `skip` is a folder to leave out (the setup folder itself).
     """
     top = (root / entry).resolve()
-    if top.is_relative_to(root.resolve()):  # the entry itself may be a symlink to ~/.ssh
-        check_dotfile(top.relative_to(root.resolve()).as_posix())
+    if holds_secrets(top.as_posix()):  # the entry itself may be a symlink, for example to ~/.ssh
+        raise ConfigError(f"refusing {entry}: {top} usually contains secrets")
     if not (root / entry).is_dir():
         return [entry]
     found = []
@@ -144,7 +148,7 @@ def dotfiles_in(root: Path, entry: str, exclude: list[str], skip: Path | None = 
                 continue
             if path.is_symlink():
                 print(f"skip: {path} is a symlink")
-            elif any(f"/{s}/" in f"/{rel.casefold()}/" for s in SECRET_PATHS):  # at any depth
+            elif holds_secrets((top / path.relative_to(root / entry)).as_posix()):
                 print(f"skip: {path} usually contains secrets")
             elif path.is_dir():
                 if skip is None or path.resolve() != skip.resolve():
